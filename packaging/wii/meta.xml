@@ -2,7 +2,7 @@
 <app version="1">
 	<name>Wiipout</name>
 	<coder>Mayo</coder>
-	<version>1.0</version>
+	<version>1.1</version>
 	<release_date>20261121000000</release_date>
 	<short_description>Wipeout port for the Wii</short_description>
 	<long_description>Wipeout port for the Nintendo Wii platform</long_description>

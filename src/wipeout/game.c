@@ -593,6 +593,7 @@ save_t save = {
 	.music_volume = 0.5,
 	.internal_roll = 0.6,
 	.screen_shake = 0.5,
+	.show_minimap = true,
 	.ui_scale = 0,
 	.draw_stats = DRAW_STATS_OFF,
 	.fullscreen = false,
@@ -940,6 +941,7 @@ void game_init(void) {
 				if ((item = cJSON_GetObjectItem(settings, "internal_roll"))) save.internal_roll = item->valuedouble;
 				if ((item = cJSON_GetObjectItem(settings, "screen_shake"))) save.screen_shake = item->valuedouble;
 				if ((item = cJSON_GetObjectItem(settings, "ui_scale"))) save.ui_scale = item->valueint;
+				if ((item = cJSON_GetObjectItem(settings, "show_minimap")) && cJSON_IsBool(item)) save.show_minimap = item->valueint;
 				if ((item = cJSON_GetObjectItem(settings, "draw_stats"))) save.draw_stats = item->valueint;
 				if ((item = cJSON_GetObjectItem(settings, "fullscreen"))) save.fullscreen = item->valueint;
 				if ((item = cJSON_GetObjectItem(settings, "screen_res"))) save.screen_res = item->valueint;
@@ -1130,6 +1132,7 @@ void game_update(void) {
 		cJSON_AddNumberToObject(settings, "internal_roll", (double)save.internal_roll);
 		cJSON_AddNumberToObject(settings, "screen_shake", (double)save.screen_shake);
 		cJSON_AddNumberToObject(settings, "ui_scale", (double)save.ui_scale);
+		cJSON_AddBoolToObject(settings, "show_minimap", save.show_minimap);
 		cJSON_AddNumberToObject(settings, "draw_stats", (double)save.draw_stats);
 		cJSON_AddBoolToObject(settings, "fullscreen", save.fullscreen);
 		cJSON_AddNumberToObject(settings, "screen_res", (double)save.screen_res);

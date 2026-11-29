@@ -286,6 +286,7 @@ typedef struct {
 	int screen_res;
 	int post_effect;
 	float screen_shake;
+	bool show_minimap;
 
 	// Modern controller options
 	bool vibration_toggle;

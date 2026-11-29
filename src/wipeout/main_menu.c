@@ -39,6 +39,9 @@ static struct {
 } models;
 
 static void draw_model(Object *model, vec2_t offset, vec3_t pos, float rotation) {
+	if (!model) {
+		return;
+	}
 	render_set_view(vec3(0,0,0), vec3(0, -M_PI, -M_PI));
 	render_set_screen_position(offset);
 	mat4_t mat = mat4_identity();
@@ -357,6 +360,11 @@ static void toggle_screen_shake(menu_t *menu, int data) {
 	save.is_dirty = true;
 }
 
+static void toggle_minimap(menu_t *menu, int data) {
+	save.show_minimap = data;
+	save.is_dirty = true;
+}
+
 static const char *opts_off_on[] = {"OFF", "ON"};
 static const char *opts_roll[] = {"0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100"};
 static const char *opts_ui_sizes[] = {"AUTO", "1X", "2X", "3X", "4X"};
@@ -376,6 +384,7 @@ static void page_options_video_init(menu_t *menu) {
 
 #ifdef PLATFORM_WII
 	menu_page_add_toggle(page, save.screen_shake * 2, "SCREEN SHAKE", opts_screen_shake, len(opts_screen_shake), toggle_screen_shake);
+	menu_page_add_toggle(page, save.show_minimap, "MINIMAP", opts_off_on, len(opts_off_on), toggle_minimap);
 	menu_page_add_toggle(page, save.draw_stats, "DRAW STATS", opts_draw_stats, len(opts_draw_stats), toggle_draw_stats);
 	(void)toggle_fullscreen; (void)toggle_internal_roll; (void)toggle_ui_scale; (void)toggle_res; (void)toggle_post;
 #else
@@ -385,6 +394,7 @@ static void page_options_video_init(menu_t *menu) {
 	menu_page_add_toggle(page, save.internal_roll * 10, "INTERNAL VIEW ROLL", opts_roll, len(opts_roll), toggle_internal_roll);
 	menu_page_add_toggle(page, save.screen_shake * 2, "SCREEN SHAKE", opts_screen_shake, len(opts_screen_shake), toggle_screen_shake);
 	menu_page_add_toggle(page, save.ui_scale, "UI SCALE", opts_ui_sizes, len(opts_ui_sizes), toggle_ui_scale);
+	menu_page_add_toggle(page, save.show_minimap, "MINIMAP", opts_off_on, len(opts_off_on), toggle_minimap);
 	menu_page_add_toggle(page, save.draw_stats, "DRAW STATS", opts_draw_stats, len(opts_draw_stats), toggle_draw_stats);
 	menu_page_add_toggle(page, save.screen_res, "SCREEN RESOLUTION", opts_res, len(opts_res), toggle_res);
 	menu_page_add_toggle(page, save.post_effect, "POST PROCESSING", opts_post, len(opts_post), toggle_post);
@@ -746,12 +756,24 @@ static void page_circuit_init(menu_t *menu) {
 	objects_unpack_imp((Object **)&DEST, sizeof(DEST)/sizeof(Object*), SRC)
 
 static void objects_unpack_imp(Object **dest_array, int len, Object *src) {
+	if (!src) {
+		memset(dest_array, 0, len * sizeof(Object *));
+		return;
+	}
 	int i;
 	for (i = 0; src && i < len; i++) {
 		dest_array[i] = src;
 		src = src->next;
 	}
 	error_if(i != len, "expected %d models got %d", len, i)
+}
+
+// PC-only menu models; the PSX disc alone lacks some, so the menu runs without them.
+static Object *menu_models_load(char *prm, char *cmp) {
+	if (!platform_asset_exists(prm) || (cmp && !platform_asset_exists(cmp))) {
+		return NULL;
+	}
+	return objects_load(prm, cmp ? image_get_compressed_textures(cmp) : texture_list_empty());
 }
 
 
@@ -765,13 +787,13 @@ void main_menu_init(void) {
 	background = image_get_texture("wipeout/textures/wipeout1.tim");
 	track_images = image_get_compressed_textures("wipeout/textures/track.cmp");
 
-	objects_unpack(models.race_classes, objects_load("wipeout/common/leeg.prm", image_get_compressed_textures("wipeout/common/leeg.cmp")));
-	objects_unpack(models.teams, objects_load("wipeout/common/teams.prm", texture_list_empty()));
-	objects_unpack(models.pilots, objects_load("wipeout/common/pilot.prm", image_get_compressed_textures("wipeout/common/pilot.cmp")));
-	objects_unpack(models.options, objects_load("wipeout/common/alopt.prm", image_get_compressed_textures("wipeout/common/alopt.cmp")));
-	objects_unpack(models.rescue, objects_load("wipeout/common/rescu.prm", image_get_compressed_textures("wipeout/common/rescu.cmp")));
-	objects_unpack(models.controller, objects_load("wipeout/common/pad1.prm", image_get_compressed_textures("wipeout/common/pad1.cmp")));
-	objects_unpack(models.misc, objects_load("wipeout/common/msdos.prm", image_get_compressed_textures("wipeout/common/msdos.cmp")));
+	objects_unpack(models.race_classes, menu_models_load("wipeout/common/leeg.prm", "wipeout/common/leeg.cmp"));
+	objects_unpack(models.teams, menu_models_load("wipeout/common/teams.prm", NULL));
+	objects_unpack(models.pilots, menu_models_load("wipeout/common/pilot.prm", "wipeout/common/pilot.cmp"));
+	objects_unpack(models.options, menu_models_load("wipeout/common/alopt.prm", "wipeout/common/alopt.cmp"));
+	objects_unpack(models.rescue, menu_models_load("wipeout/common/rescu.prm", "wipeout/common/rescu.cmp"));
+	objects_unpack(models.controller, menu_models_load("wipeout/common/pad1.prm", "wipeout/common/pad1.cmp"));
+	objects_unpack(models.misc, menu_models_load("wipeout/common/msdos.prm", "wipeout/common/msdos.cmp"));
 
 	menu_reset(main_menu);
 	page_main_init(main_menu);

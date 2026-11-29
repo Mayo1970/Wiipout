@@ -1,0 +1,530 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wiipeout data converter</title>
+<style>
+	:root { color-scheme: dark; font-family: system-ui, sans-serif; }
+	body { margin: 0; background: #111; color: #ddd; }
+	main { max-width: 760px; margin: 0 auto; padding: 24px; }
+	h1 { font-size: 22px; margin: 0 0 4px; }
+	p { line-height: 1.45; }
+	.muted { color: #999; font-size: 14px; }
+	fieldset { border: 1px solid #333; border-radius: 6px; margin: 16px 0; padding: 12px 16px; }
+	legend { padding: 0 6px; font-weight: 600; }
+	input[type=file] { display: block; margin: 8px 0; }
+	button { font: inherit; padding: 8px 18px; border-radius: 4px; border: 0; background: #e8b100; color: #111; font-weight: 600; cursor: pointer; }
+	button:disabled { background: #555; color: #999; cursor: default; }
+	progress { width: 100%; height: 14px; margin-top: 12px; }
+	#log { background: #000; border: 1px solid #333; border-radius: 4px; padding: 10px; height: 260px; overflow: auto; font: 13px/1.4 ui-monospace, monospace; white-space: pre-wrap; margin-top: 12px; }
+	.err { color: #ff6b6b; } .warn { color: #ffc56b; } .ok { color: #7bd88f; }
+	#download { display: inline-block; margin-top: 12px; color: #e8b100; font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+	<h1>Wiipeout data converter</h1>
+	<p class="muted">Makes the <code>wipeout/</code> data folder from your own wipEout discs. Everything runs in this browser tab. No file leaves your computer.</p>
+
+	<fieldset>
+		<legend>1. PlayStation disc (NTSC)</legend>
+		<p class="muted">Select an <code>.iso</code>, or a <code>.cue</code> together with all of its <code>.bin</code> files. Only bin/cue images have the CD music.</p>
+		<input type="file" id="psx" multiple accept=".iso,.bin,.cue,.img">
+	</fieldset>
+
+	<fieldset>
+		<legend>2. PC disc (optional)</legend>
+		<p class="muted">The game needs some <code>common/</code> menu models from the PC version. The converter takes only the files that the PlayStation disc does not have.</p>
+		<input type="file" id="pc" multiple accept=".iso,.bin,.cue,.img">
+	</fieldset>
+
+	<fieldset>
+		<legend>3. Options</legend>
+		<label><input type="checkbox" id="music" checked> Convert the CD audio tracks to QOA music</label>
+	</fieldset>
+
+	<button id="go">Convert</button>
+	<progress id="bar" value="0" max="1"></progress>
+	<div id="log"></div>
+	<a id="download" hidden>Download wipeout.zip</a>
+	<p class="muted">Unzip the file. Copy the <code>wipeout/</code> folder to <code>apps/wiipeout/</code> on the SD card or USB drive. The converter does not make <code>intro.mpeg</code>: the intro video is optional.</p>
+</main>
+
+<script id="core">
+"use strict";
+// Port of src/libs/qoa.h qoa_encode(); the output must match the C encoder byte for byte.
+const QOA_SLICE_LEN = 20, QOA_FRAME_LEN = 256 * 20;
+const QOA_QUANT = Int32Array.of(7, 7, 7, 5, 5, 3, 3, 1, 0, 0, 2, 2, 4, 4, 6, 6, 6);
+const QOA_RECIP = Int32Array.of(65536, 9363, 3121, 1457, 781, 475, 311, 216, 156, 117, 90, 71, 57, 47, 39, 32);
+const QOA_DEQUANT = (() => {
+	const sf = [1, 7, 21, 45, 84, 138, 211, 304, 421, 562, 731, 928, 1157, 1419, 1715, 2048];
+	const dqt = [0.75, -0.75, 2.5, -2.5, 4.5, -4.5, 7, -7];
+	const t = new Int32Array(128);
+	for (let s = 0; s < 16; s++) {
+		for (let q = 0; q < 8; q++) {
+			const v = sf[s] * dqt[q];
+			t[s * 8 + q] = Math.sign(v) * Math.round(Math.abs(v));
+		}
+	}
+	return t;
+})();
+
+function qoaEncode(samples, channels, samplerate, onProgress) {
+	const total = Math.floor(samples.length / channels);
+	const numFrames = Math.ceil(total / QOA_FRAME_LEN);
+	const numSlices = Math.ceil(total / QOA_SLICE_LEN);
+	const out = new Uint8Array(8 + numFrames * 8 + numFrames * 16 * channels + numSlices * 8 * channels);
+	const dv = new DataView(out.buffer);
+	let p = 0;
+	const put = (hi, lo) => { dv.setUint32(p, hi >>> 0); dv.setUint32(p + 4, lo >>> 0); p += 8; };
+	const pack16 = (a, b) => ((a & 0xffff) << 16) | (b & 0xffff);
+
+	const hist = new Int32Array(4 * channels), wts = new Int32Array(4 * channels);
+	for (let c = 0; c < channels; c++) { wts[c * 4 + 2] = -(1 << 13); wts[c * 4 + 3] = 1 << 14; }
+	const bh = new Int32Array(4), bw = new Int32Array(4);
+	const q = new Int32Array(20), bq = new Int32Array(20);
+	const prevSf = new Int32Array(channels);
+
+	put(0x716f6166, total);
+	for (let f = 0; f < total; f += QOA_FRAME_LEN) {
+		const frameLen = Math.min(QOA_FRAME_LEN, total - f);
+		const slices = Math.ceil(frameLen / QOA_SLICE_LEN);
+		put((channels << 24) | samplerate, (frameLen << 16) | (8 + 16 * channels + 8 * slices * channels));
+		for (let c = 0; c < channels; c++) {
+			const o = c * 4;
+			put(pack16(hist[o], hist[o + 1]), pack16(hist[o + 2], hist[o + 3]));
+			put(pack16(wts[o], wts[o + 1]), pack16(wts[o + 2], wts[o + 3]));
+		}
+		prevSf.fill(0);
+
+		for (let s = 0; s < frameLen; s += QOA_SLICE_LEN) {
+			const sliceLen = Math.min(QOA_SLICE_LEN, frameLen - s);
+			for (let c = 0; c < channels; c++) {
+				const o = c * 4, base = (f + s) * channels + c;
+				let bestRank = Infinity, bestSf = 0;
+				for (let sfi = 0; sfi < 16; sfi++) {
+					const sf = (sfi + prevSf[c]) % 16, recip = QOA_RECIP[sf], dq = sf * 8;
+					let h0 = hist[o], h1 = hist[o + 1], h2 = hist[o + 2], h3 = hist[o + 3];
+					let w0 = wts[o], w1 = wts[o + 1], w2 = wts[o + 2], w3 = wts[o + 3];
+					let rank = 0;
+					for (let i = 0; i < sliceLen; i++) {
+						const sample = samples[base + i * channels];
+						const pred = ((Math.imul(w0, h0) + Math.imul(w1, h1) + Math.imul(w2, h2) + Math.imul(w3, h3)) | 0) >> 13;
+						const residual = (sample - pred) | 0;
+						let n = (Math.imul(residual, recip) + 32768) >> 16;
+						n += (residual > 0 ? 1 : residual < 0 ? -1 : 0) - (n > 0 ? 1 : n < 0 ? -1 : 0);
+						const quant = QOA_QUANT[(n < -8 ? -8 : n > 8 ? 8 : n) + 8];
+						const deq = QOA_DEQUANT[dq + quant];
+						let rec = (pred + deq) | 0;
+						rec = rec < -32768 ? -32768 : rec > 32767 ? 32767 : rec;
+						let pen = (((Math.imul(w0, w0) + Math.imul(w1, w1) + Math.imul(w2, w2) + Math.imul(w3, w3)) | 0) >> 18) - 0x8ff;
+						if (pen < 0) pen = 0;
+						const err = sample - rec;
+						rank += err * err + pen * pen;
+						if (rank > bestRank) break;
+						const delta = deq >> 4;
+						w0 = (w0 + (h0 < 0 ? -delta : delta)) | 0;
+						w1 = (w1 + (h1 < 0 ? -delta : delta)) | 0;
+						w2 = (w2 + (h2 < 0 ? -delta : delta)) | 0;
+						w3 = (w3 + (h3 < 0 ? -delta : delta)) | 0;
+						h0 = h1; h1 = h2; h2 = h3; h3 = rec;
+						q[i] = quant;
+					}
+					if (rank < bestRank) {
+						bestRank = rank; bestSf = sf;
+						bq.fill(0);
+						for (let i = 0; i < sliceLen; i++) bq[i] = q[i];
+						bh[0] = h0; bh[1] = h1; bh[2] = h2; bh[3] = h3;
+						bw[0] = w0; bw[1] = w1; bw[2] = w2; bw[3] = w3;
+					}
+				}
+				prevSf[c] = bestSf;
+				for (let i = 0; i < 4; i++) { hist[o + i] = bh[i]; wts[o + i] = bw[i]; }
+				// 4 bit scalefactor + 20 x 3 bit residuals; residual 9 straddles the two words.
+				let hi = bestSf << 28, lo = 0;
+				for (let i = 0; i < 9; i++) hi |= bq[i] << (25 - i * 3);
+				hi |= bq[9] >> 2;
+				lo = (bq[9] & 3) << 30;
+				for (let i = 10; i < 20; i++) lo |= bq[i] << (27 - (i - 10) * 3);
+				put(hi, lo);
+			}
+		}
+		if (onProgress) onProgress((f + frameLen) / total);
+	}
+	return out;
+}
+</script>
+
+<script id="worker">
+self.onmessage = (e) => {
+	const { id, pcm } = e.data;
+	const samples = new Int16Array(pcm);
+	let last = 0;
+	const qoa = qoaEncode(samples, 2, 44100, (v) => {
+		if (v - last > 0.02) { last = v; self.postMessage({ id, progress: v }); }
+	});
+	self.postMessage({ id, done: qoa.buffer }, [qoa.buffer]);
+};
+</script>
+
+<script>
+"use strict";
+const TRACK_FILES = ["library.cmp", "library.ttf", "scene.cmp", "scene.prm", "sky.cmp", "sky.prm", "track.trf", "track.trs", "track.trv"];
+const REQUIRED = [
+	...["alcol.cmp", "alcol.prm", "allsh.cmp", "allsh.prm", "alopt.cmp", "alopt.prm", "cam1s.prm", "cam2s.prm", "cam3s.prm",
+		"cam4s.prm", "cam5s.prm", "cam6s.prm", "cam7s.prm", "ebolt.prm", "effects.cmp", "leeg.cmp", "leeg.prm", "mine.cmp",
+		"mine.prm", "miss.prm", "msdos.cmp", "msdos.prm", "pad1.cmp", "pad1.prm", "pilot.cmp", "pilot.prm", "rescu.cmp",
+		"rescu.prm", "rock.prm", "shld.prm", "shp1s.prm", "shp2s.prm", "shp3s.prm", "shp4s.prm", "shp5s.prm", "shp6s.prm",
+		"shp7s.prm", "sky.prm", "teams.prm", "wicons.cmp"].map((f) => "common/" + f),
+	...["anast.cmp", "arial.cmp", "arian.cmp", "chang.cmp", "dekka.cmp", "drfonts.cmp", "paul.cmp", "shad1.tim", "shad2.tim",
+		"shad3.tim", "shad4.tim", "solar.cmp", "sophi.cmp", "speedo.tim", "target2.tim", "track.cmp", "wipeout1.tim",
+		"wiptitle.tim"].map((f) => "textures/" + f),
+	"sound/wipeout.vb", "sound/wipeout.vh",
+	...Array.from({ length: 14 }, (_, i) => TRACK_FILES.map((f) => `track${String(i + 1).padStart(2, "0")}/${f}`)).flat(),
+];
+const DATA_DIRS = /^(common|textures|sound|track(0[1-9]|1[0-4]))$/;
+const MUSIC_TRACKS = 11;
+const MSDOS_FILES = ["common/msdos.cmp", "common/msdos.prm"];
+
+const $ = (id) => document.getElementById(id);
+function log(msg, cls) {
+	const line = document.createElement("div");
+	if (cls) line.className = cls;
+	line.textContent = msg;
+	$("log").appendChild(line);
+	$("log").scrollTop = $("log").scrollHeight;
+}
+const readBytes = async (file, start, end) => new Uint8Array(await file.slice(start, end).arrayBuffer());
+const baseName = (s) => s.split(/[\\/]/).pop().toLowerCase();
+
+// ---- Disc images ----------------------------------------------------------
+
+function parseMsf(s) {
+	const [m, sec, f] = s.split(":").map(Number);
+	return (m * 60 + sec) * 75 + f;
+}
+
+function parseCue(text) {
+	const tracks = [];
+	let file = null, track = null;
+	for (const raw of text.split(/\r?\n/)) {
+		const line = raw.trim();
+		let m;
+		if ((m = line.match(/^FILE\s+"(.+)"\s+\S+$/i) || line.match(/^FILE\s+(\S+)\s+\S+$/i))) {
+			file = m[1];
+		} else if ((m = line.match(/^TRACK\s+(\d+)\s+(\S+)/i))) {
+			const type = m[2].toUpperCase();
+			track = { num: Number(m[1]), type, file, sectorSize: type.endsWith("/2048") ? 2048 : 2352, index: {} };
+			tracks.push(track);
+		} else if ((m = line.match(/^INDEX\s+(\d+)\s+(\d+:\d+:\d+)/i)) && track) {
+			track.index[Number(m[1])] = parseMsf(m[2]);
+		}
+	}
+	return tracks;
+}
+
+// Resolves each track to a byte range [start, end) inside its own file.
+function layoutTracks(tracks, files) {
+	for (let i = 0; i < tracks.length; i++) {
+		const t = tracks[i];
+		t.blob = files.get(baseName(t.file));
+		if (!t.blob) throw new Error(`The cue sheet needs "${t.file}". Select it together with the .cue file.`);
+		const next = tracks[i + 1];
+		t.start = (t.index[1] ?? t.index[0] ?? 0) * t.sectorSize;
+		if (next && next.file === t.file) t.end = (next.index[0] ?? next.index[1]) * t.sectorSize;
+		else t.end = t.blob.size;
+	}
+	return tracks;
+}
+
+async function openImage(fileList, label) {
+	const files = new Map([...fileList].map((f) => [f.name.toLowerCase(), f]));
+	const cue = [...fileList].find((f) => /\.cue$/i.test(f.name));
+	let tracks;
+	if (cue) {
+		tracks = layoutTracks(parseCue(await cue.text()), files);
+		if (!tracks.length) throw new Error(`${label}: the cue sheet has no tracks.`);
+	} else {
+		const img = [...fileList].find((f) => /\.(iso|bin|img)$/i.test(f.name));
+		if (!img) throw new Error(`${label}: select an .iso, .bin or .cue file.`);
+		if (fileList.length > 1) log(`${label}: no .cue file selected. Using only ${img.name}.`, "warn");
+		const head = await readBytes(img, 0, 12);
+		const raw = head[0] === 0 && head[11] === 0 && head.subarray(1, 11).every((b) => b === 0xff);
+		tracks = [{ num: 1, type: raw ? "MODE2/2352" : "MODE1/2048", sectorSize: raw ? 2352 : 2048, blob: img, start: 0, end: img.size }];
+	}
+	const data = tracks.find((t) => t.type !== "AUDIO");
+	if (!data) throw new Error(`${label}: the image has no data track.`);
+	return { disc: new Disc(data), audio: tracks.filter((t) => t.type === "AUDIO") };
+}
+
+class Disc {
+	constructor(track) { this.t = track; }
+
+	// Returns the 2048 byte user data of `count` sectors from `lba`.
+	async read(lba, count) {
+		const ss = this.t.sectorSize;
+		const raw = await readBytes(this.t.blob, this.t.start + lba * ss, this.t.start + (lba + count) * ss);
+		if (ss === 2048) return raw;
+		const out = new Uint8Array(count * 2048);
+		for (let i = 0; i < count; i++) {
+			const s = i * ss;
+			const off = raw[s + 15] === 1 ? 16 : 24;
+			out.set(raw.subarray(s + off, s + off + 2048), i * 2048);
+		}
+		return out;
+	}
+
+	async readDir(lba, size) {
+		const buf = await this.read(lba, Math.ceil(size / 2048));
+		const entries = [];
+		for (let sec = 0; sec < buf.length; sec += 2048) {
+			let p = sec;
+			while (p < sec + 2048) {
+				const len = buf[p];
+				if (len === 0) break;
+				const nameLen = buf[p + 32];
+				const name = String.fromCharCode(...buf.subarray(p + 33, p + 33 + nameLen));
+				const dv = new DataView(buf.buffer, p);
+				if (!(nameLen === 1 && buf[p + 33] <= 1)) {
+					entries.push({
+						name: name.replace(/;\d+$/, "").replace(/\.$/, "").toLowerCase(),
+						lba: dv.getUint32(2, true),
+						size: dv.getUint32(10, true),
+						dir: (buf[p + 25] & 2) !== 0,
+					});
+				}
+				p += len;
+			}
+		}
+		return entries;
+	}
+
+	async root() {
+		const pvd = await this.read(16, 1);
+		if (String.fromCharCode(...pvd.subarray(1, 6)) !== "CD001") throw new Error("This is not an ISO 9660 data track.");
+		const dv = new DataView(pvd.buffer, 156);
+		return { name: "", lba: dv.getUint32(2, true), size: dv.getUint32(10, true), dir: true };
+	}
+
+	async readFile(e) {
+		return (await this.read(e.lba, Math.ceil(e.size / 2048))).subarray(0, e.size);
+	}
+}
+
+// Finds the game data folder: the first directory (breadth first) with a "common" and a "track01" sub folder.
+async function findDataRoot(disc) {
+	const queue = [{ dir: await disc.root(), path: "/" }];
+	let fallback = null, seen = 0;
+	while (queue.length && seen++ < 500) {
+		const { dir, path } = queue.shift();
+		const entries = await disc.readDir(dir.lba, dir.size);
+		const names = new Set(entries.filter((e) => e.dir).map((e) => e.name));
+		if (names.has("common")) {
+			if (names.has("track01")) return { entries, path };
+			fallback ??= { entries, path };
+		}
+		for (const e of entries) if (e.dir) queue.push({ dir: e, path: path + e.name + "/" });
+	}
+	return fallback;
+}
+
+async function collectData(disc, label, out, onlyMissing) {
+	const root = await findDataRoot(disc);
+	if (!root) throw new Error(`${label}: no wipEout data folder found on this disc.`);
+	log(`${label}: data folder is ${root.path.toUpperCase()}`);
+	let added = 0;
+	for (const d of root.entries.filter((e) => e.dir && DATA_DIRS.test(e.name))) {
+		for (const f of await disc.readDir(d.lba, d.size)) {
+			const path = `${d.name}/${f.name}`;
+			if (f.dir || out.has(path) || (onlyMissing && !onlyMissing.has(path))) continue;
+			out.set(path, await disc.readFile(f));
+			added++;
+		}
+	}
+	return added;
+}
+
+// ---- Music ------------------------------------------------------------------
+
+function makeWorker() {
+	try {
+		const src = $("core").textContent + $("worker").textContent;
+		return new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+	} catch (e) {
+		return null;
+	}
+}
+
+async function encodeTracks(audio, out, onProgress) {
+	const jobs = audio.slice(0, MUSIC_TRACKS).map((t, i) => ({ t, name: `music/track${String(i + 1).padStart(2, "0")}.qoa`, progress: 0 }));
+	const report = () => onProgress(jobs.reduce((a, j) => a + j.progress, 0) / jobs.length);
+	const poolSize = Math.max(1, Math.min(4, (navigator.hardwareConcurrency || 2) - 1, jobs.length));
+	let next = 0;
+
+	async function encodeOne(worker, job) {
+		const pcm = (await readBytes(job.t.blob, job.t.start, job.t.end)).buffer;
+		const len = pcm.byteLength - (pcm.byteLength % 4);
+		const pcm4 = len === pcm.byteLength ? pcm : pcm.slice(0, len);
+		if (!worker) {
+			await new Promise((r) => setTimeout(r));
+			return qoaEncode(new Int16Array(pcm4), 2, 44100, (v) => { job.progress = v; });
+		}
+		return new Promise((resolve, reject) => {
+			worker.onerror = (e) => reject(new Error(e.message));
+			worker.onmessage = (e) => {
+				if (e.data.done) resolve(new Uint8Array(e.data.done));
+				else { job.progress = e.data.progress; report(); }
+			};
+			worker.postMessage({ id: job.name, pcm: pcm4 }, [pcm4]);
+		});
+	}
+
+	async function lane() {
+		const worker = makeWorker();
+		while (next < jobs.length) {
+			const job = jobs[next++];
+			const qoa = await encodeOne(worker, job);
+			job.progress = 1;
+			report();
+			out.set(job.name, qoa);
+			const secs = Math.round((job.t.end - job.t.start) / 176400);
+			log(`  ${job.name}  (CD track ${job.t.num}, ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")})`);
+		}
+		if (worker) worker.terminate();
+	}
+	await Promise.all(Array.from({ length: poolSize }, lane));
+}
+
+// ---- ZIP (store only) -------------------------------------------------------
+
+const CRC_TABLE = (() => {
+	const t = new Uint32Array(256);
+	for (let n = 0; n < 256; n++) {
+		let c = n;
+		for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+		t[n] = c >>> 0;
+	}
+	return t;
+})();
+function crc32(data) {
+	let c = 0xffffffff;
+	for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
+	return (c ^ 0xffffffff) >>> 0;
+}
+
+function makeZip(entries) {
+	const parts = [], central = [];
+	let offset = 0;
+	const now = new Date();
+	const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+	const dosDate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+	for (const [name, data] of entries) {
+		const nameBytes = new TextEncoder().encode(name);
+		const crc = crc32(data);
+		const local = new DataView(new ArrayBuffer(30));
+		local.setUint32(0, 0x04034b50, true);
+		local.setUint16(4, 10, true);
+		local.setUint16(10, dosTime, true);
+		local.setUint16(12, dosDate, true);
+		local.setUint32(14, crc, true);
+		local.setUint32(18, data.length, true);
+		local.setUint32(22, data.length, true);
+		local.setUint16(26, nameBytes.length, true);
+		parts.push(local, nameBytes, data);
+
+		const cd = new DataView(new ArrayBuffer(46));
+		cd.setUint32(0, 0x02014b50, true);
+		cd.setUint16(4, 20, true);
+		cd.setUint16(6, 10, true);
+		cd.setUint16(12, dosTime, true);
+		cd.setUint16(14, dosDate, true);
+		cd.setUint32(16, crc, true);
+		cd.setUint32(20, data.length, true);
+		cd.setUint32(24, data.length, true);
+		cd.setUint16(28, nameBytes.length, true);
+		cd.setUint32(42, offset, true);
+		central.push(cd, nameBytes);
+		offset += 30 + nameBytes.length + data.length;
+	}
+	const cdSize = central.reduce((a, p) => a + p.byteLength, 0);
+	const end = new DataView(new ArrayBuffer(22));
+	end.setUint32(0, 0x06054b50, true);
+	end.setUint16(8, entries.length, true);
+	end.setUint16(10, entries.length, true);
+	end.setUint32(12, cdSize, true);
+	end.setUint32(16, offset, true);
+	return new Blob([...parts, ...central, end], { type: "application/zip" });
+}
+
+// ---- Main -------------------------------------------------------------------
+
+async function convert() {
+	const psxFiles = $("psx").files, pcFiles = $("pc").files;
+	if (!psxFiles.length) throw new Error("Select the PlayStation disc image first.");
+	const out = new Map();
+	const bar = $("bar");
+
+	const psx = await openImage(psxFiles, "PlayStation disc");
+	log(`PlayStation disc: ${psx.audio.length} audio tracks.`);
+	log(`PlayStation disc: copied ${await collectData(psx.disc, "PlayStation disc", out)} files.`);
+
+	let missing = REQUIRED.filter((p) => !out.has(p));
+	if (missing.length && pcFiles.length) {
+		const pc = await openImage(pcFiles, "PC disc");
+		const added = await collectData(pc.disc, "PC disc", out, new Set(missing));
+		log(`PC disc: copied ${added} missing files.`);
+		missing = REQUIRED.filter((p) => !out.has(p));
+	}
+
+	if ($("music").checked) {
+		if (!psx.audio.length) {
+			log("No CD audio found. Music needs a bin/cue image. Skipping music.", "warn");
+		} else {
+			if (psx.audio.length !== MUSIC_TRACKS) log(`Expected ${MUSIC_TRACKS} audio tracks, found ${psx.audio.length}. Check the music order in game.`, "warn");
+			log("Encoding music to QOA. This can take some minutes.");
+			await encodeTracks(psx.audio, out, (v) => { bar.value = v; });
+		}
+	}
+	bar.value = 1;
+
+	const missingMsdos = missing.filter((p) => MSDOS_FILES.includes(p));
+	missing = missing.filter((p) => !MSDOS_FILES.includes(p));
+	const fix = pcFiles.length ? "Copy them into the folder by hand." : "Add the PC disc in step 2, or copy them into the folder by hand.";
+	if (missingMsdos.length) {
+		log(`Warning: ${missingMsdos.map((p) => "wipeout/" + p).join(", ")} missing. Some menu entries will not be shown, but the game still runs.`, "warn");
+		if (!missing.length) log(fix, "warn");
+	}
+	if (missing.length) {
+		log(`${missing.length} required files are missing:`, "err");
+		for (const p of missing) log(`  wipeout/${p}`, "err");
+		log(fix, "err");
+	} else if (!missingMsdos.length) {
+		log("All required files are present.", "ok");
+	}
+
+	const entries = [...out].sort(([a], [b]) => a.localeCompare(b)).map(([p, d]) => ["wipeout/" + p, d]);
+	const zip = makeZip(entries);
+	const link = $("download");
+	if (link.href) URL.revokeObjectURL(link.href);
+	link.href = URL.createObjectURL(zip);
+	link.download = "wipeout.zip";
+	link.textContent = `Download wipeout.zip (${(zip.size / 1048576).toFixed(1)} MB, ${entries.length} files)`;
+	link.hidden = false;
+}
+
+$("go").addEventListener("click", async () => {
+	$("go").disabled = true;
+	$("download").hidden = true;
+	$("log").textContent = "";
+	$("bar").value = 0;
+	try {
+		await convert();
+	} catch (e) {
+		log(e.message || String(e), "err");
+	}
+	$("go").disabled = false;
+});
+</script>
+</body>
+</html>

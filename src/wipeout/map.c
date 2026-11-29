@@ -1,9 +1,11 @@
 #include "map.h"
 #include "../render.h"
+#include "../platform.h"
 #include "track.h"
 #include "ship.h"
 #include "game.h"
 #include "image.h"
+#include "ui.h"
 #include <math.h>
 
 #define BASE_MAP_WIDTH  120
@@ -21,12 +23,19 @@ void map_update(void) {
 }
 
 void map_draw(void *track_ptr, void *ships_ptr, int ship_count, int player_ship_index) {
+    if (!save.show_minimap) {
+        return;
+    }
+
     if (!track_ptr || !ships_ptr || player_ship_index < 0 || player_ship_index >= ship_count) {
         return;
     }
 
     if (!map_assets_initialized) {
-        pilot_cmp_textures = image_get_compressed_textures("wipeout/common/pilot.cmp");
+        // PC-only file; without it the map shows plain markers.
+        pilot_cmp_textures = platform_asset_exists("wipeout/common/pilot.cmp")
+            ? image_get_compressed_textures("wipeout/common/pilot.cmp")
+            : texture_list_empty();
         map_assets_initialized = true;
     }
 
@@ -44,10 +53,11 @@ void map_draw(void *track_ptr, void *ships_ptr, int ship_count, int player_ship_
     int map_width  = (int)(BASE_MAP_WIDTH * ui_scale);
     int map_height = (int)(BASE_MAP_HEIGHT * ui_scale);
     int map_margin = (int)(BASE_MAP_MARGIN * ui_scale);
-    int offset_up  = (int)(50.0f * ui_scale);
 
-    int screen_x_offset = map_margin; 
-    int screen_y_offset = screen_size.y - map_height - map_margin - offset_up;
+    // Sit above the lap time stack (current at -30, previous laps up to -75 in hud.c).
+    vec2i_t anchor = ui_scaled_pos(UI_POS_BOTTOM | UI_POS_LEFT, vec2i(16, -82));
+    int screen_x_offset = anchor.x;
+    int screen_y_offset = anchor.y - map_height;
     if (split) {
         screen_x_offset = (screen_size.x - map_width) / 2;
         screen_y_offset = screen_size.y / 2 - map_height - map_margin;
