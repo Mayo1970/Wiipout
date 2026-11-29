@@ -34,6 +34,10 @@ There are two builds:
 
 The game data is not included. It is copyrighted. You must supply it.
 
+Use the [Wiipeout data converter](https://mayo1970.github.io/Wiipout/) to make the `wipeout/` folder from your own PSX disc image (and optionally the PC disc). It runs in the browser. No file leaves your computer. Unzip the result and copy the `wipeout/` folder to `apps/wiipeout/`.
+
+To do it by hand:
+
 1. Copy the PSX NTSC wipEout data to `apps/wiipeout/wipeout/`.
 2. Copy the `common/` menu models from the PC version to `apps/wiipeout/wipeout/common/`.
 3. Optional: add music in QOA format. Name the files `wipeout/music/track01.qoa` to `wipeout/music/track11.qoa`.

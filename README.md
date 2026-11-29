@@ -28,7 +28,7 @@ Short version:
 2. Copy `dist/apps/wiipeout/` to `apps/wiipout/` on the SD card or USB drive.
 3. Add your own wipEout game data to `apps/wiipout/wipeout/`.
 
-The game data is not included. It is copyrighted. You must supply it.
+The game data is not included. It is copyrighted. You must supply it. Use the [Wiipeout data converter](https://mayo1970.github.io/Wiipout/) to make the `wipeout/` folder from your own PSX disc image.
 
 CI builds `boot.dol` on every push and uploads it as an artifact.
 
